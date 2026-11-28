@@ -15,10 +15,10 @@ Test world: world 0001, a town street the network never trained on.
 | Network | Frames | Sign AP50 | Sign mAP | Road IoU | Road precision | Road recall | ms per frame |
 |---|---|---|---|---|---|---|---|
 | Fixed road mask (where road usually is, no network) | all 4,470 | | | 0.579 | 0.668 | 0.814 | |
-| **Two heads, learning rate 0.01 (carried forward)** | **all 4,470** | **0.656** | **0.415** | **0.827** | 0.832 | 0.993 | 25.3 |
+| **Two heads, learning rate 0.01 (carried forward)** | **all 4,470** | **0.656** | **0.415** | **0.827** | 0.832 | 0.993 | 24.9 |
 | the same, three seeds | 447 moments | 0.671 to 0.690 | 0.427 to 0.446 | 0.824 to 0.840 | | | |
 | Starting recipe (learning rate 0.005), three seeds | 447 moments | 0.639 to 0.652 | 0.404 to 0.421 | 0.817 to 0.829 | | | |
-| Signs only, same recipe | 447 moments | 0.692 | 0.473 | | | | 22.9 |
+| Signs only, same recipe | 447 moments | 0.692 | 0.473 | | | | 22.8 |
 | Road only, same recipe | 447 moments | | | 0.842 | | | 15.6 |
 | Heads on the frozen backbone | 447 moments | 0.325 | 0.147 | 0.856 | | | |
 
@@ -29,7 +29,7 @@ The 447 moments are one rendering per moment of the test world, the frames every
 - **The world matters more than any choice of network:** every run loses 0.25 to 0.34 of AP50 and 0.07 to 0.18 of road IoU from validation to test, while the runs differ by a few hundredths. Networks tested on the other unseen worlds score 0.370 to 0.665 AP50, so the validation world (a quiet road through trees with few, large signs) is the easy exception rather than the test world being uniquely hard.
 - **The road head calls the town's pavement road:** the road is almost never missed (recall 0.993), but 84.4% of the false road is terrain, the sidewalks and a paved square that the grassy training worlds never showed; the worst frames, with the camera turned toward that square, fall to a road IoU of 0.29 to 0.34.
 - **Shop signs and billboards cause the false alarms:** at the confidence threshold chosen on validation (0.90), precision falls from 0.934 on validation to 0.587 on test while recall holds at 0.777. Small signs are the other weakness: 52.8% are found, against over 91% of medium and large ones.
-- **Equal training is a trade between the tasks:** without balancing, the detector's gradient into the shared backbone is 3 to 12 times the road's. Balancing it lifts the road and lowers the signs at the same validation score (0.958 either way). On the test world each task trained alone beats the shared network (AP50 0.692 against 0.649, road IoU 0.842 against 0.817), while one pass saves 13.1 ms per frame against running both.
+- **Equal training is a trade between the tasks:** without balancing, the detector's gradient into the shared backbone is 3 to 12 times the road's. Balancing it lifts the road and lowers the signs at the same validation score (0.958 either way). On the test world each task trained alone beats the shared network (AP50 0.692 against 0.649, road IoU 0.842 against 0.817), while one pass saves 13.4 ms per frame against running both.
 - **Fine-tuning the backbone pays on validation and costs the road in the town:** it adds 6.7 points of AP50 and 5.4 of road IoU on validation, yet the frozen backbone has one of the best road IoUs on test (0.856).
 - **The learning rate was the one setting that mattered:** among the one-change variants judged by a rule fixed in advance (beat the recipe's three-seed mean by more than its range), doubling the stage-two learning rate to 0.01 won clearly and held over three seeds, and 0.02 was worse, so 0.01 sits inside the bracket. COCO's default anchors passed only just, with higher AP50 but looser boxes.
 - **The confidence is not a probability:** the expected calibration error on validation is 0.171; detections above 0.9 are right 93.4% of the time, and those between 0.5 and 0.9 far less often than their confidence says.
