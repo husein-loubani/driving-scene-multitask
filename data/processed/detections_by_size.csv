@@ -1,0 +1,4 @@
+size of the detection,target recall detections,target recall hits,target recall false alarms,target recall precision,best F1 detections,best F1 hits,best F1 false alarms,best F1 precision
+small,5278,1397,3881,0.26468359226979915,1562,1004,558,0.6427656850192062
+medium,6342,2445,3897,0.3855250709555345,3545,2308,1237,0.6510578279266572
+large,1949,710,1239,0.3642893791688045,1194,679,515,0.568676716917923

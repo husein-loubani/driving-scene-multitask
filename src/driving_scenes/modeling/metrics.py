@@ -21,7 +21,7 @@ runs the COCO reference implementation.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import torch
@@ -80,9 +80,20 @@ def road_scores(counts) -> dict[str, float]:
     }
 
 
-def sign_metric() -> MeanAveragePrecision:
-    """COCO average precision for boxes given as (x_min, y_min, x_max, y_max)."""
-    return MeanAveragePrecision(box_format="xyxy", iou_type="bbox", backend="pycocotools")
+def sign_metric(iou_thresholds: Sequence[float] | None = None) -> MeanAveragePrecision:
+    """
+    COCO average precision for boxes given as (x_min, y_min, x_max, y_max).
+
+    By default AP is averaged over COCO's ten IoU levels from 0.5 to 0.95; with
+    `iou_thresholds` it is averaged over those levels instead, so a single level
+    gives the AP at that level, by size class too.
+    """
+    return MeanAveragePrecision(
+        box_format="xyxy",
+        iou_type="bbox",
+        backend="pycocotools",
+        iou_thresholds=None if iou_thresholds is None else list(iou_thresholds),
+    )
 
 
 def to_cpu(items: list[Mapping[str, torch.Tensor]]) -> list[dict[str, torch.Tensor]]:

@@ -173,6 +173,22 @@ LOADER_WORKERS = 2
 # Training frames are mirrored left to right at this rate, the one augmentation
 # of the Faster R-CNN and Mask R-CNN papers.
 FLIP_RATE = 0.5
+# The augmentation tested on the held-out worlds, on top of the flip: a random
+# zoom between these two scales, shifted by up to this share of the frame's
+# width and height, which crops the frame when it zooms in and shrinks it inside
+# an unlabeled border when it zooms out; then random changes of brightness,
+# contrast, saturation and hue. A box the zoom cuts to fewer pixels than this on
+# a side is dropped.
+AUGMENT_SCALE = (0.75, 1.33)
+AUGMENT_SHIFT = (0.1, 0.1)
+AUGMENT_COLOR = {"brightness": 0.3, "contrast": 0.3, "saturation": 0.3, "hue": 0.03}
+AUGMENT_MIN_BOX = 2
+# Lightning's numeric precision. "16-mixed" would run most of a CUDA GPU's work
+# in half precision, which usually shortens training, and it is this one setting.
+# Every run here trains in 32-bit floats: the comparisons need one precision, and
+# on the Apple GPU torchvision's RoIAlign has no mixed-precision path, so under
+# autocast it gets half-precision features with full-precision boxes and stops.
+PRECISION = "32-true"
 # Stochastic gradient descent with momentum, as in those papers.
 MOMENTUM = 0.9
 WEIGHT_DECAY = 1e-4
@@ -218,20 +234,40 @@ HELD_OUT = {
     "test_0002_0006": {"train": ("0001", "0020"), "test": ("0002", "0006")},
     "test_0020": {"train": ("0001", "0002", "0006"), "test": ("0020",)},
 }
+# The held-out runs are repeated with the augmentation, under this prefix.
+AUGMENTED_PREFIX = "augmented_"
 
 # --- evaluation ----------------------------------------------------------------
 
 PREDICTION_DIR = INTERIM_DIR / "predictions"
 # A pixel is called road when its probability reaches this level.
 ROAD_THRESHOLD = 0.5
+# The fixed road mask holds the pixels that are road in at least this share of
+# the training frames.
+FIXED_MASK_SHARE = 0.5
 # Confidence thresholds tried when choosing, on validation, the one at which a
-# detection is shown as a sign.
-SCORE_THRESHOLDS = tuple(round(0.05 * step, 2) for step in range(1, 20))
-# Latency is the median over this many frames, after this many untimed ones.
+# detection is shown as a sign: steps of 0.05, and of 0.01 from 0.90 up, where
+# most confident detections sit.
+SCORE_THRESHOLDS = tuple(round(0.05 * step, 2) for step in range(1, 18)) + tuple(
+    round(0.9 + 0.01 * step, 2) for step in range(10)
+)
+# A missed stop sign costs a car more than a false alarm, so the threshold is
+# the highest one that still finds this share of the validation signs.
+TARGET_RECALL = 0.95
+# Latency is the median over this many frames, after this many untimed ones,
+# and each machine's measurement is kept apart.
 TIMING_FRAMES = 110
 TIMING_WARMUP = 10
-# A detection counts as a hit when it overlaps a sign by at least this IoU.
+LATENCY_DIR = INTERIM_DIR / "latency"
+# A detection counts as a hit when it overlaps a sign by at least this IoU. AP
+# is also rescored at the looser level, to see how much the long posts in the
+# sign labels cost the boxes.
 MATCH_IOU = 0.5
+LOOSE_MATCH_IOU = 0.3
+# GradNorm's asymmetry: zero asks for equal gradient norms, as the balancing
+# here does, and larger values give more gradient to the task whose loss has
+# fallen least.
+GRADNORM_ALPHAS = (0.0, 0.5, 1.0, 1.5)
 # Confidence bins of equal width for the reliability of the detection scores.
 CALIBRATION_BINS = 10
 
@@ -246,6 +282,10 @@ RENDERING_STEPS = 40
 CEILING_FRAMES = 600
 # A sign box overlapping a box of another frame by this IoU counts as the same sign.
 SAME_SIGN_IOU = 0.5
+# Following a sign from step to step: a box overlapping one of the previous
+# step's boxes by this IoU continues a sign, and a box that overlaps none of
+# them starts a new one.
+TRACK_IOU = 0.3
 
 # --- notebook ------------------------------------------------------------------
 

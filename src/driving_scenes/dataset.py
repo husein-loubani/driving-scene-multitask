@@ -32,11 +32,17 @@ import pandas as pd
 import torch
 from joblib import Parallel, delayed
 from PIL import Image
+from torchvision import tv_tensors
+from torchvision.transforms import v2
 from torchvision.transforms.v2 import functional as transforms
 
 from driving_scenes import cache
 from driving_scenes.config import (
     ANNOTATION_FOLDER,
+    AUGMENT_COLOR,
+    AUGMENT_MIN_BOX,
+    AUGMENT_SCALE,
+    AUGMENT_SHIFT,
     CLASSES,
     FRAME_TABLE,
     IGNORE_LABEL,
@@ -189,13 +195,15 @@ def build_index(
 
     Returns the frame table with one row of measurements per frame, and the
     sign table with one row per traffic-sign region. The cache is keyed on the
-    frame list and the size of every annotation file, so a changed download
-    rebuilds it.
+    frame list, the size of every annotation file and the code of this module,
+    so a changed download or a changed decoder rebuilds it.
     """
     annotation_sizes = np.array(
         [(raw_dir / ANNOTATION_FOLDER / f"{file}.json").stat().st_size for file in frames["file"]]
     )
-    key = cache.fingerprint("index", frames["frame_id"].to_numpy(), annotation_sizes, CLASSES)
+    key = cache.fingerprint(
+        "index", frames["frame_id"].to_numpy(), annotation_sizes, cache.code_digest(__name__)
+    )
     if cache.is_current(frame_table_path, key) and cache.is_current(sign_table_path, key):
         return (
             pd.read_csv(frame_table_path, dtype={"world": str, "tagged_world": str}),
@@ -315,6 +323,31 @@ def boxes_by_frame(signs: pd.DataFrame) -> dict[str, np.ndarray]:
     }
 
 
+def augmentation() -> v2.Compose:
+    """
+    The random zoom, shift and color change of the augmented runs.
+
+    The frame keeps its size: zooming in crops it, and zooming out shrinks it
+    inside a black border whose mask pixels are unlabeled, so the border counts
+    neither for nor against the road. The boxes follow the zoom and are clipped
+    to the frame, and a box the crop leaves almost nothing of is dropped with
+    its label. The color changes touch the image alone.
+    """
+    return v2.Compose(
+        [
+            v2.RandomAffine(
+                degrees=0,
+                translate=AUGMENT_SHIFT,
+                scale=AUGMENT_SCALE,
+                interpolation=v2.InterpolationMode.BILINEAR,
+                fill={tv_tensors.Image: 0.0, tv_tensors.Mask: IGNORE_LABEL},
+            ),
+            v2.ColorJitter(**AUGMENT_COLOR),
+            v2.SanitizeBoundingBoxes(min_size=AUGMENT_MIN_BOX),
+        ]
+    )
+
+
 class FrameDataset(torch.utils.data.Dataset):
     """
     Frames with their sign boxes and road mask, ready for the network.
@@ -322,7 +355,8 @@ class FrameDataset(torch.utils.data.Dataset):
     An item is the image as floats in [0, 1], a target with `boxes` and
     `labels` in the detector's format, the road mask (1 road, 0 other, 255
     unlabeled) and the row number of the frame. With `flip` above zero the
-    frame, its mask and its boxes are mirrored left to right at that rate.
+    frame, its mask and its boxes are mirrored left to right at that rate, and
+    with `augment` they also go through `augmentation`.
     """
 
     def __init__(
@@ -332,6 +366,7 @@ class FrameDataset(torch.utils.data.Dataset):
         raw_dir: Path = RAW_DIR,
         label_dir: Path = LABEL_DIR,
         flip: float = 0.0,
+        augment: bool = False,
     ):
         self.files = frames["file"].tolist()
         self.frame_ids = frames["frame_id"].tolist()
@@ -340,6 +375,7 @@ class FrameDataset(torch.utils.data.Dataset):
             boxes.get(frame_id, np.zeros((0, 4), np.float32)) for frame_id in self.frame_ids
         ]
         self.raw_dir, self.label_dir, self.flip = raw_dir, label_dir, flip
+        self.augment = augmentation() if augment else None
 
     def __len__(self) -> int:
         return len(self.files)
@@ -354,7 +390,22 @@ class FrameDataset(torch.utils.data.Dataset):
             width = image.shape[-1]
             boxes[:, [0, 2]] = width - boxes[:, [2, 0]]
         target = {"boxes": boxes, "labels": torch.ones(len(boxes), dtype=torch.int64)}
+        if self.augment is not None:
+            image, target, road = self.augmented(image, target, road)
         return image, target, road, row
+
+    def augmented(self, image: torch.Tensor, target: dict, road: torch.Tensor) -> tuple:
+        """The frame, its target and its mask after one draw of the augmentation."""
+        boxes = tv_tensors.BoundingBoxes(
+            target["boxes"], format="XYXY", canvas_size=tuple(image.shape[-2:])
+        )
+        image, target, road = self.augment(
+            tv_tensors.Image(image),
+            {"boxes": boxes, "labels": target["labels"]},
+            tv_tensors.Mask(road),
+        )
+        target = {"boxes": target["boxes"].as_subclass(torch.Tensor), "labels": target["labels"]}
+        return image.as_subclass(torch.Tensor), target, road.as_subclass(torch.Tensor)
 
 
 def collate(batch: Sequence) -> tuple[list, list, torch.Tensor, torch.Tensor]:

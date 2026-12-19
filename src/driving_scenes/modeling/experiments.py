@@ -13,6 +13,7 @@ from pathlib import Path
 import pandas as pd
 
 from driving_scenes.config import (
+    AUGMENTED_PREFIX,
     BALANCE,
     FINETUNE_EPOCHS,
     FINETUNE_LR,
@@ -27,7 +28,7 @@ from driving_scenes.config import (
     VARIANTS,
 )
 from driving_scenes.dataset import assign_partitions, one_rendering_per_step
-from driving_scenes.modeling.evaluate import Predictions, cached_predictions
+from driving_scenes.modeling.predict import Predictions, cached_predictions
 from driving_scenes.modeling.train import fit
 
 
@@ -44,21 +45,23 @@ def train_recipe(
     seed: int = RANDOM_SEED,
     anchors: str = "adapted",
     prefix: str = "",
+    augment: bool = False,
 ) -> tuple[Path, Path]:
     """
     The two stages of the final recipe: heads on the frozen backbone, then fine-tuning.
 
     Stage two continues the rendering cycle where stage one left it, so the
     eight epochs together show each moment under eight different renderings.
+    With `augment`, both stages add the random zoom, shift and color change.
     """
     heads = fit(
         train, val, signs, f"{prefix}heads_seed{seed}",
-        stages=0, epochs=HEAD_EPOCHS, lr=HEAD_LR, anchors=anchors, seed=seed,
+        stages=0, epochs=HEAD_EPOCHS, lr=HEAD_LR, anchors=anchors, seed=seed, augment=augment,
     )  # fmt: skip
     tuned = fit(
         train, val, signs, f"{prefix}recipe_seed{seed}",
         stages=FINETUNE_STAGES, epochs=FINETUNE_EPOCHS, lr=FINETUNE_LR, balance=BALANCE,
-        anchors=anchors, seed=seed, start=heads, shift=HEAD_EPOCHS,
+        anchors=anchors, seed=seed, start=heads, shift=HEAD_EPOCHS, augment=augment,
     )  # fmt: skip
     return heads, tuned
 
@@ -136,32 +139,37 @@ def train_seeds(
 
 
 def train_held_out(
-    name: str, frames: pd.DataFrame, signs: pd.DataFrame
+    name: str, frames: pd.DataFrame, signs: pd.DataFrame, augment: bool = False
 ) -> tuple[Path, pd.DataFrame]:
     """
     The recipe trained with the worlds of `HELD_OUT[name]`, and the frames it is tested on.
 
-    Validation is the main split's validation world.
+    Validation is the main split's validation world. The augmented version of
+    a held-out run differs from the plain one in the augmentation alone.
     """
     plan = HELD_OUT[name]
     train = frames[frames["world"].isin(plan["train"])]
     val = frames[frames["world"].isin(PARTITIONS["validation"])]
-    _, tuned = train_recipe(train, val, signs, prefix=f"{name}_")
+    prefix = f"{name}_{AUGMENTED_PREFIX if augment else ''}"
+    _, tuned = train_recipe(train, val, signs, prefix=prefix, augment=augment)
     return tuned, frames[frames["world"].isin(plan["test"])]
 
 
 def held_out_predictions(
-    frames: pd.DataFrame, signs: pd.DataFrame, prediction_dir: Path = PREDICTION_DIR
+    frames: pd.DataFrame,
+    signs: pd.DataFrame,
+    augment: bool = False,
+    prediction_dir: Path = PREDICTION_DIR,
 ) -> dict[str, Predictions]:
     """
     Each held-out run's predictions on one rendering per moment of the worlds it never saw.
 
-    The prediction files are named as the training queue names them, so the
-    predictions it computed are found and reused.
+    The prediction files are named after the runs, so predictions computed by a
+    background job are found and reused.
     """
     result = {}
     for name in HELD_OUT:
-        run, held = train_held_out(name, frames, signs)
+        run, held = train_held_out(name, frames, signs, augment)
         path = prediction_dir / f"{run.name}_test_moments.npz"
         result[name] = cached_predictions(run, one_rendering_per_step(held), signs, path)
     return result

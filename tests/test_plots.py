@@ -130,7 +130,37 @@ def test_every_chart_labels_its_axes(tmp_path):
         },
         index=pd.Index(["road", "terrain", "sky"], name="true class"),
     )
+    candidates = pd.DataFrame(
+        {"distinct signs": [65, 10], "share small": [0.43, 0.5]}, index=["0002", "0018"]
+    )
+    shares_by_epoch = pd.DataFrame(
+        {
+            "sign loss over epoch 1": [1.0, 0.8],
+            "GradNorm, alpha 0": [0.5, 0.5],
+            "GradNorm, alpha 1": [0.5, 0.4],
+            "plain sum (measured)": [0.2, 0.1],
+        },
+        index=[1, 2],
+    )
+    loose = pd.DataFrame(
+        {"all": [0.7, 0.6], "small": [0.5, 0.4], "medium": [0.8, 0.7], "large": [0.7, 0.6]},
+        index=[0.3, 0.5],
+    )
+    paired = pd.DataFrame(
+        {
+            ("ap", "balanced"): [0.6, 0.62, 0.61],
+            ("ap", "sum"): [0.65, 0.66, 0.655],
+            ("ap", "difference"): [0.05, 0.04, 0.045],
+        },
+        index=[42, 43, "mean"],
+    )
     figures = {
+        "candidates": plots.plot_validation_candidates(candidates, "0018"),
+        "gradnorm": plots.plot_gradnorm_shares(shares_by_epoch),
+        "loose": plots.plot_ap_by_iou(loose),
+        "paired": plots.plot_side_by_side(
+            paired, ("balanced", "sum"), {"ap": "Signs: AP50"}, "Seed"
+        ),
         "shares": plots.plot_class_shares(shares),
         "shapes": plots.plot_sign_shapes(signs),
         "light": plots.plot_rendering_light(frames),
@@ -145,7 +175,7 @@ def test_every_chart_labels_its_axes(tmp_path):
         "pulls": plots.plot_pulls(pulls),
         "runs": plots.plot_runs(runs),
         "groups": plots.plot_group_scores(groups, "Rendering"),
-        "sweep": plots.plot_threshold_sweep(sweep, 0.5),
+        "sweep": plots.plot_threshold_sweep(sweep, {"target recall": 0.1, "best F1": 0.5}),
         "sizes": plots.plot_size_scores(sizes),
         "reliability": plots.plot_reliability(reliability, 0.05),
         "calls": plots.plot_road_calls({"validation": calls, "test": calls}),

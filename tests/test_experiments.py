@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from driving_scenes.config import (
+    AUGMENTED_PREFIX,
     BALANCE,
     FINETUNE_EPOCHS,
     FINETUNE_LR,
@@ -155,15 +156,29 @@ def test_held_out_predictions_score_each_run_on_the_worlds_it_never_saw(monkeypa
     monkeypatch.setattr(
         experiments,
         "train_held_out",
-        lambda name, all_frames, signs: (
+        lambda name, all_frames, signs, augment: (
             Path(f"{name}_recipe_seed42"),
             all_frames[all_frames["world"].isin(HELD_OUT[name]["test"])],
         ),
     )
     monkeypatch.setattr(experiments, "cached_predictions", fake_predictions)
-    result = held_out_predictions(frames, None, tmp_path)
+    result = held_out_predictions(frames, None, prediction_dir=tmp_path)
     assert list(result) == list(HELD_OUT)
     for (run, worlds, path), (name, plan) in zip(predicted, HELD_OUT.items(), strict=True):
         assert worlds == set(plan["test"])
         assert path == tmp_path / f"{run.name}_test_moments.npz"
         assert run == Path(f"{name}_recipe_seed42")
+
+
+def test_an_augmented_held_out_run_differs_from_the_plain_one_in_the_augmentation_alone(calls):
+    frames = frames_of(["0001", "0002", "0006", "0018", "0020"])
+    name = next(iter(HELD_OUT))
+    plain, _ = train_held_out(name, frames, None)
+    augmented, _ = train_held_out(name, frames, None, augment=True)
+    assert plain == Path(f"{name}_recipe_seed42")
+    assert augmented == Path(f"{name}_{AUGMENTED_PREFIX}recipe_seed42")
+    first, second = calls[:2], calls[2:]
+    for before, after in zip(first, second, strict=True):
+        assert not before["augment"] and after["augment"]
+        changed = {key for key in before if key not in ("name", "train", "val", "start")}
+        assert {key for key in changed if before[key] != after[key]} == {"augment"}

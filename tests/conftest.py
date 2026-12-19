@@ -16,6 +16,7 @@ import zlib
 
 import matplotlib
 import numpy as np
+import pandas as pd
 import pytest
 from PIL import Image
 
@@ -123,3 +124,57 @@ def indexed(raw_dir, tmp_path):
         n_jobs=1,
     )
     return frames, signs, label_dir
+
+
+# Stored predictions with hand-checkable outcomes, shared by the evaluation tests.
+PREDICTED_SIGNS = pd.DataFrame(
+    {
+        "frame_id": ["a", "a", "b"],
+        "x_min": [0.0, 50.0, 10.0],
+        "y_min": [0.0, 0.0, 10.0],
+        "x_max": [10.0, 60.0, 20.0],
+        "y_max": [30.0, 30.0, 40.0],
+    }
+)
+
+
+def make_predictions(counts=True):
+    """Frame a: a sign found, one missed, a false alarm. Frame b: its sign found. c: empty."""
+    from driving_scenes.modeling.predict import Predictions
+
+    return Predictions(
+        tasks=("signs", "road") if counts else ("signs",),
+        frame_ids=np.array(["a", "b", "c"]),
+        counts=np.array([[6, 2, 10, 2], [5, 0, 10, 0], [0, 1, 19, 0]]) if counts else None,
+        boxes=np.array(
+            [[0, 0, 10, 30], [100, 0, 110, 30], [10, 10, 20, 40], [11, 10, 21, 40]],
+            dtype=np.float32,
+        ),
+        scores=np.array([0.9, 0.6, 0.8, 0.3], dtype=np.float32),
+        box_frame=np.array([0, 0, 1, 1]),
+    )
+
+
+@pytest.fixture
+def trained(indexed, raw_dir, tmp_path, monkeypatch):
+    """A network trained for one epoch on the synthetic frames, on the CPU."""
+    import torch
+
+    from driving_scenes import dataset as dataset_module
+    from driving_scenes.modeling import latency as latency_module
+    from driving_scenes.modeling import model as model_module
+    from driving_scenes.modeling import predict as predict_module
+    from driving_scenes.modeling.train import fit
+
+    monkeypatch.setattr(model_module, "MIN_SIZE", HEIGHT)
+    monkeypatch.setattr(model_module, "MAX_SIZE", WIDTH)
+    monkeypatch.setattr(dataset_module, "VARIATIONS", ("clone", "fog"))
+    for module in (predict_module, latency_module):
+        monkeypatch.setattr(module, "device", lambda: torch.device("cpu"))
+    frames, signs, label_dir = indexed
+    run = fit(
+        frames[frames["world"] == "0001"], frames[frames["world"] == "0002"], signs, "run",
+        stages=0, epochs=1, lr=0.01, run_dir=tmp_path / "runs", raw_dir=raw_dir,
+        label_dir=label_dir, workers=0, accelerator="cpu",
+    )  # fmt: skip
+    return run, frames, signs, label_dir

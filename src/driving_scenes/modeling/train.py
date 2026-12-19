@@ -49,24 +49,19 @@ from torch.utils.data import DataLoader
 
 from driving_scenes import cache
 from driving_scenes.config import (
-    ANCHOR_SETS,
     BALANCE_MODES,
     BATCH_SIZE,
-    DETECTIONS_PER_IMAGE,
     FLIP_RATE,
     LABEL_DIR,
     LOADER_WORKERS,
-    MAX_SIZE,
-    MIN_SIZE,
     MOMENTUM,
+    PRECISION,
     PULL_EVERY,
     PULL_MOMENTUM,
     PYRAMID_LEVELS,
     RANDOM_SEED,
     RAW_DIR,
-    ROAD_HEAD_CHANNELS,
     RUN_DIR,
-    SCORE_FLOOR,
     TASKS,
     WARMUP_START,
     WARMUP_STEPS,
@@ -166,7 +161,12 @@ class TaskBalance:
 
     In the "sum" mode every weight is one. In the "equal" mode a task's weight
     is the mean pull over its own smoothed pull, so the weighted pulls are
-    equal and their sum stays what it was.
+    equal and their sum stays what it was. That is GradNorm (Chen et al. 2018)
+    with its asymmetry alpha set to zero: GradNorm aims each task's gradient
+    norm at the mean norm times the task's relative inverse training rate to
+    the power alpha, which for alpha zero makes all norms equal. Here the
+    weights follow from the measured pulls directly instead of being learned
+    by their own gradient descent.
     """
 
     def __init__(self, tasks: Sequence[str], mode: str, momentum: float = PULL_MOMENTUM):
@@ -294,7 +294,7 @@ class FrameData(LightningDataModule):
     Every training epoch shows each moment of each training video once, under
     the next of its ten renderings, so the weather and the camera angle change
     from epoch to epoch at no extra cost. Validation always uses the same
-    rendering of each moment.
+    rendering of each moment, and only training frames are flipped or augmented.
     """
 
     def __init__(
@@ -306,15 +306,21 @@ class FrameData(LightningDataModule):
         label_dir: Path,
         shift: int,
         workers: int,
+        augment: bool = False,
     ):
         super().__init__()
         self.train, self.val, self.signs = train, val, signs
         self.raw_dir, self.label_dir = raw_dir, label_dir
-        self.shift, self.workers = shift, workers
+        self.shift, self.workers, self.augment = shift, workers, augment
 
     def loader(self, frames: pd.DataFrame, training: bool) -> DataLoader:
         data = FrameDataset(
-            frames, self.signs, self.raw_dir, self.label_dir, flip=FLIP_RATE if training else 0.0
+            frames,
+            self.signs,
+            self.raw_dir,
+            self.label_dir,
+            flip=FLIP_RATE if training else 0.0,
+            augment=self.augment and training,
         )
         return DataLoader(
             data,
@@ -344,6 +350,23 @@ def label_digest(frames: pd.DataFrame, signs: pd.DataFrame) -> list:
         frames[["pixels_road", "unlabeled_pixels"]].to_numpy(),
         boxes[BOX_COLUMNS].to_numpy(),
     ]
+
+
+def fit_key(train: pd.DataFrame, val: pd.DataFrame, signs: pd.DataFrame, settings: dict) -> str:
+    """
+    The fingerprint of a training stage: its frames and labels, its settings and its code.
+
+    The code part covers this module and everything of the package it imports
+    (the network, the loader, the scores), with every constant they read, so a
+    changed head, loss, augmentation or batch size trains the run again.
+    """
+    return cache.fingerprint(
+        "fit",
+        label_digest(train, signs),
+        label_digest(val, signs),
+        settings,
+        cache.code_digest(__name__),
+    )
 
 
 def read_settings(run: Path) -> dict:
@@ -415,6 +438,7 @@ def fit(
     seed: int = RANDOM_SEED,
     start: Path | None = None,
     shift: int = 0,
+    augment: bool = False,
     run_dir: Path = RUN_DIR,
     raw_dir: Path = RAW_DIR,
     label_dir: Path = LABEL_DIR,
@@ -426,10 +450,11 @@ def fit(
 
     `stages` is how many ResNet stages are fine-tuned (zero freezes the whole
     backbone), `start` is the run whose kept weights this stage begins from
-    (COCO weights when None), and `shift` is the rendering cycle of the first
-    epoch. A stage takes up to an hour on the Apple-silicon GPU, so a finished
-    run is reused, but only when its fingerprint matches: the same frames and
-    labels, the same starting weights, the same settings and seed.
+    (COCO weights when None), `shift` is the rendering cycle of the first
+    epoch, and `augment` adds the random zoom, shift and color change to the
+    flip. A finished run is reused, but only when its fingerprint matches: the
+    same frames and labels, starting weights, settings, seed and code, so a
+    change to any of them trains the stage again.
     """
     run = run_dir / name
     settings = {
@@ -441,23 +466,10 @@ def fit(
         "anchors": anchors,
         "seed": seed,
         "shift": shift,
+        "augment": augment,
         "start": None if start is None else cache.read_stamp(start),
     }
-    recipe = {
-        "batch": BATCH_SIZE,
-        "flip": FLIP_RATE,
-        "momentum": MOMENTUM,
-        "weight_decay": WEIGHT_DECAY,
-        "warmup": (WARMUP_START, WARMUP_STEPS),
-        "pull": (PULL_EVERY, PULL_MOMENTUM),
-        "anchors": ANCHOR_SETS[anchors],
-        "input": (MIN_SIZE, MAX_SIZE),
-        "road_head": ROAD_HEAD_CHANNELS,
-        "detections": (SCORE_FLOOR, DETECTIONS_PER_IMAGE),
-    }
-    key = cache.fingerprint(
-        "fit", label_digest(train, signs), label_digest(val, signs), settings, recipe
-    )
+    key = fit_key(train, val, signs, settings)
     if cache.is_current(run, key):
         return run
     shutil.rmtree(run, ignore_errors=True)
@@ -475,6 +487,7 @@ def fit(
             max_epochs=epochs,
             accelerator=accelerator,
             devices=1,
+            precision=PRECISION,
             logger=CSVLogger(save_dir=run, name="", version=""),
             callbacks=[
                 ModelCheckpoint(
@@ -491,7 +504,8 @@ def fit(
             enable_progress_bar=False,
             enable_model_summary=False,
         )
-        trainer.fit(module, FrameData(train, val, signs, raw_dir, label_dir, shift, workers))
+        data = FrameData(train, val, signs, raw_dir, label_dir, shift, workers, augment)
+        trainer.fit(module, data)
     del trainer
     release_memory()
     pulls = pd.DataFrame(module.pulls or {"step": [], "epoch": []})

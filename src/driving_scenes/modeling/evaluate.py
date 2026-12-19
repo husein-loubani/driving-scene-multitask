@@ -1,212 +1,48 @@
 """
-Predictions of a finished run on a set of frames, kept on disk, and the scores read from them.
+Scores read from stored predictions, and the analyses built on them.
 
-Predicting the 4,470 test frames takes about a quarter of an hour, so a run's
-predictions are computed once and stored with a fingerprint of the weights and
-the frames. What is stored is what every later analysis needs and no more: the
-road counts of every frame (true and false positives and negatives) and every
-detection with its box, its confidence and its frame. Any group of frames, a
-rendering, a size class or a single frame, can then be scored without
-predicting again.
+Every function here works from a `predict.Predictions`, the detections and
+road counts a run produced once, so any group of frames, a rendering, a size
+class or a single frame is scored without running the network again. The
+exceptions draw a handful of frames for the figures.
 """
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
 from torchmetrics.functional.classification import binary_calibration_error
 from torchvision.ops import box_iou
 
-from driving_scenes import cache
 from driving_scenes.config import (
-    BATCH_SIZE,
     CALIBRATION_BINS,
-    CLASSES,
+    COCO_SIZE_EDGES,
     EXTREME_STEP_GAP,
-    IGNORE_LABEL,
+    GRADNORM_ALPHAS,
     LABEL_DIR,
-    LOADER_WORKERS,
+    LOOSE_MATCH_IOU,
     MATCH_IOU,
     RAW_DIR,
-    ROAD_CLASS,
     ROAD_THRESHOLD,
-    SCORE_FLOOR,
     SCORE_THRESHOLDS,
-    TIMING_FRAMES,
-    TIMING_WARMUP,
+    TARGET_RECALL,
 )
 from driving_scenes.dataset import (
     BOX_COLUMNS,
-    FrameDataset,
     boxes_by_frame,
-    collate,
     frame_tensor,
     load_image,
     load_labels,
     road_target,
 )
+from driving_scenes.exploration import SIZE_NAMES
 from driving_scenes.modeling.metrics import road_counts, road_scores, sign_metric, sign_scores
-from driving_scenes.modeling.model import MultiTaskRCNN
-from driving_scenes.modeling.train import load_model
-
-
-def device() -> torch.device:
-    """The accelerator PyTorch finds (CUDA, Apple GPU or other), or the CPU."""
-    return torch.accelerator.current_accelerator(check_available=True) or torch.device("cpu")
-
-
-def synchronize(target: torch.device) -> None:
-    """Wait for the accelerator to finish its queued work, so a timer measures the work."""
-    if target.type != "cpu":
-        torch.accelerator.synchronize()
-
-
-@dataclass
-class Predictions:
-    """
-    Everything a run predicted on a set of frames.
-
-    `tasks` are the heads the network computed. `counts` holds tp, fp, tn, fn
-    per frame, or is None for a network without a road head; the detections
-    are flat arrays, with `box_frame` giving the row of each detection's frame
-    in `frame_ids`.
-    """
-
-    tasks: tuple[str, ...]
-    frame_ids: np.ndarray
-    counts: np.ndarray | None
-    boxes: np.ndarray
-    scores: np.ndarray
-    box_frame: np.ndarray
-
-    def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        arrays = {
-            "tasks": np.array(self.tasks),
-            "frame_ids": self.frame_ids.astype(str),
-            "boxes": self.boxes,
-            "scores": self.scores,
-            "box_frame": self.box_frame,
-        }
-        if self.counts is not None:
-            arrays["counts"] = self.counts
-        with open(path, "wb") as handle:
-            np.savez_compressed(handle, **arrays)
-
-    @classmethod
-    def load(cls, path: Path) -> Predictions:
-        with np.load(path) as stored:
-            return cls(
-                tasks=tuple(str(task) for task in stored["tasks"]),
-                frame_ids=stored["frame_ids"],
-                counts=stored.get("counts"),
-                boxes=stored["boxes"],
-                scores=stored["scores"],
-                box_frame=stored["box_frame"],
-            )
-
-    def subset(self, keep: np.ndarray) -> Predictions:
-        """The predictions of the frames where `keep` is true, in their order."""
-        rows = np.flatnonzero(keep)
-        new_row = np.full(len(self.frame_ids), -1)
-        new_row[rows] = np.arange(len(rows))
-        chosen = np.isin(self.box_frame, rows)
-        return Predictions(
-            tasks=self.tasks,
-            frame_ids=self.frame_ids[rows],
-            counts=None if self.counts is None else self.counts[rows],
-            boxes=self.boxes[chosen],
-            scores=self.scores[chosen],
-            box_frame=new_row[self.box_frame[chosen]],
-        )
-
-    def detections(self) -> list[dict[str, torch.Tensor]]:
-        """Per frame, the detections in the detector's format."""
-        order = np.argsort(self.box_frame, kind="stable")
-        bounds = np.searchsorted(self.box_frame[order], np.arange(len(self.frame_ids) + 1))
-        result = []
-        for start, end in zip(bounds[:-1], bounds[1:], strict=True):
-            rows = order[start:end]
-            result.append(
-                {
-                    "boxes": torch.from_numpy(self.boxes[rows].astype(np.float32)),
-                    "scores": torch.from_numpy(self.scores[rows].astype(np.float32)),
-                    "labels": torch.ones(len(rows), dtype=torch.int64),
-                }
-            )
-        return result
-
-
-@torch.no_grad()
-def predict_frames(
-    model: MultiTaskRCNN,
-    frames: pd.DataFrame,
-    signs: pd.DataFrame,
-    raw_dir: Path = RAW_DIR,
-    label_dir: Path = LABEL_DIR,
-    workers: int = LOADER_WORKERS,
-    batch_size: int = BATCH_SIZE,
-) -> Predictions:
-    """Run the network over the frames in batches and keep its road counts and detections."""
-    target = device()
-    model = model.to(target).eval()
-    data = FrameDataset(frames, signs, raw_dir, label_dir)
-    loader = DataLoader(data, batch_size=batch_size, num_workers=workers, collate_fn=collate)
-    counts, boxes, scores, box_frame = [], [], [], []
-    for images, _, road, rows in loader:
-        detections, probability = model.predict([image.to(target) for image in images])
-        if probability is not None:
-            counts.append(road_counts(probability, road))
-        for row, found in zip(rows.tolist(), detections, strict=True):
-            boxes.append(found["boxes"].cpu().numpy())
-            scores.append(found["scores"].cpu().numpy())
-            box_frame.append(np.full(len(found["scores"]), row))
-    return Predictions(
-        tasks=model.tasks,
-        frame_ids=frames["frame_id"].to_numpy(),
-        counts=torch.cat(counts).numpy() if counts else None,
-        boxes=np.concatenate(boxes).astype(np.float32),
-        scores=np.concatenate(scores).astype(np.float32),
-        box_frame=np.concatenate(box_frame).astype(np.int64),
-    )
-
-
-def cached_predictions(
-    run: Path,
-    frames: pd.DataFrame,
-    signs: pd.DataFrame,
-    path: Path,
-    raw_dir: Path = RAW_DIR,
-    label_dir: Path = LABEL_DIR,
-    workers: int = LOADER_WORKERS,
-) -> Predictions:
-    """
-    A run's predictions on the frames, computed once and reloaded while nothing has changed.
-
-    The fingerprint covers the run's own fingerprint (so retrained weights are
-    predicted again), the frames, and the thresholds applied while predicting.
-    """
-    key = cache.fingerprint(
-        "predictions",
-        cache.read_stamp(run),
-        frames["frame_id"].to_numpy(),
-        ROAD_THRESHOLD,
-        SCORE_FLOOR,
-    )
-    if cache.is_current(path, key):
-        return Predictions.load(path)
-    model = load_model(run)
-    predictions = predict_frames(model, frames, signs, raw_dir, label_dir, workers)
-    predictions.save(path)
-    cache.record(path, key)
-    del model
-    return predictions
+from driving_scenes.modeling.model import ROAD_LOSS, MultiTaskRCNN
+from driving_scenes.modeling.predict import Predictions, device
 
 
 def truth_by_frame(frame_ids: np.ndarray, signs: pd.DataFrame) -> list[dict[str, torch.Tensor]]:
@@ -329,6 +165,8 @@ def frame_scores(
 
     A sign is found when a detection at or above the threshold hits it; a
     detection at or above the threshold that hits nothing is a false alarm.
+    `box_fit` is the mean IoU of the hits with the signs they found, how
+    tightly the boxes fit, and is missing in a frame without a hit.
     """
     truth = truth_by_frame(predictions.frame_ids, signs)
     kept = predictions.scores >= score_threshold
@@ -336,7 +174,9 @@ def frame_scores(
     for row, frame_id in enumerate(predictions.frame_ids):
         mine = kept & (predictions.box_frame == row)
         true_boxes = truth[row]["boxes"].numpy()
-        hits = match_detections(predictions.boxes[mine], predictions.scores[mine], true_boxes, iou)
+        boxes = predictions.boxes[mine]
+        assigned = assign_detections(boxes, predictions.scores[mine], true_boxes, iou)
+        hits = assigned >= 0
         found, alarms = int(hits.sum()), int((~hits).sum())
         rows.append(
             {
@@ -345,6 +185,7 @@ def frame_scores(
                 "found": found,
                 "missed": len(true_boxes) - found,
                 "false_alarms": alarms,
+                "box_fit": box_fit(boxes[hits], true_boxes[assigned[hits]]),
             }
         )
     table = pd.DataFrame(rows)
@@ -357,6 +198,16 @@ def frame_scores(
         # Frames with no sign and no false alarm have no F1, so they get no combined score.
         table["combined"] = (table["road_iou"] + table["sign_f1"]) / 2
     return table
+
+
+def box_fit(boxes: np.ndarray, truth: np.ndarray) -> float:
+    """The mean IoU of each box with the sign in the same row of `truth`; missing without a box."""
+    if not len(boxes):
+        return np.nan
+    overlap = box_iou(
+        torch.tensor(boxes, dtype=torch.float32), torch.tensor(truth, dtype=torch.float32)
+    )
+    return float(overlap.diagonal().mean())
 
 
 def distinct_moments(ranked: pd.DataFrame, count: int, gap: int) -> pd.DataFrame:
@@ -376,13 +227,18 @@ def extreme_frames(
     """
     The `count` best frames by one score, best first, then the `count` worst, worst first.
 
-    Frames without the score are left out. Among equal scores, fewer sign
-    errors rank higher, so the worst of a tie is the frame with the most errors.
-    Neighboring frames and the renderings of one moment are near-copies, so the
-    frames chosen at each end lie at least `gap` steps apart.
+    Frames without the score are left out. Many frames tie on a perfect or a
+    zero sign F1, so ties are broken by what the network did: more signs found
+    rank higher, then tighter boxes (`box_fit`), then fewer errors. The best of
+    a tie is the frame with the most signs found in the tightest boxes, and
+    the worst the frame with the most errors. Neighboring frames and the
+    renderings of one moment are near-copies, so the frames chosen at each end
+    lie at least `gap` steps apart.
     """
     ranked = table.dropna(subset=[column]).sort_values(
-        [column, "errors", "frame_id"], ascending=[False, True, True]
+        [column, "found", "box_fit", "errors", "frame_id"],
+        ascending=[False, False, False, True, True],
+        na_position="last",
     )
     best = distinct_moments(ranked, count, gap).assign(rank="best")
     worst = distinct_moments(ranked.iloc[::-1], count, gap).assign(rank="worst")
@@ -393,7 +249,8 @@ def frame_titles(chosen: pd.DataFrame) -> list[str]:
     """A title per frame: its rendering and step, its road IoU and how its signs fared."""
     return [
         f"{row.variation}, step {row.step}: road IoU {row.road_iou:.2f}, "
-        f"{row.found} of {row.signs} signs found, "
+        f"{row.found} of {row.signs} signs found"
+        f"{f' (box IoU {row.box_fit:.2f})' if row.found else ''}, "
         f"{row.false_alarms} false alarm{'' if row.false_alarms == 1 else 's'}"
         for row in chosen.itertuples()
     ]
@@ -437,6 +294,78 @@ def threshold_sweep(
         f1 = 2 * precision * recall / max(precision + recall, 1e-12)
         rows.append({"threshold": threshold, "precision": precision, "recall": recall, "f1": f1})
     return pd.DataFrame(rows)
+
+
+def operating_points(sweep: pd.DataFrame, target_recall: float = TARGET_RECALL) -> pd.Series:
+    """
+    The confidence thresholds two rules pick from a validation sweep.
+
+    "target recall" is the highest threshold that still finds `target_recall`
+    of the signs, the most precision a car can have without missing more signs
+    than that. "best F1" is the threshold with the best F1, which weighs a
+    missed sign and a false alarm alike.
+    """
+    reaching = sweep[sweep["recall"] >= target_recall]
+    if reaching.empty:
+        raise ValueError(f"no threshold of the sweep reaches a recall of {target_recall}")
+    best = sweep.loc[sweep["f1"].idxmax(), "threshold"]
+    return pd.Series(
+        {"target recall": float(reaching["threshold"].max()), "best F1": float(best)},
+        name="threshold",
+    )
+
+
+def scores_at(predictions: Predictions, signs: pd.DataFrame, thresholds: pd.Series) -> pd.DataFrame:
+    """Precision, recall and F1 at each threshold of `operating_points`, one row per rule."""
+    return threshold_sweep(predictions, signs, tuple(thresholds)).set_index(thresholds.index)
+
+
+def ap_by_size_at(
+    predictions: Predictions,
+    signs: pd.DataFrame,
+    levels: Sequence[float] = (LOOSE_MATCH_IOU, MATCH_IOU),
+) -> pd.DataFrame:
+    """
+    Sign AP at each IoU level a hit needs, over all signs and per COCO size class.
+
+    Lowering the level forgives boxes that find a sign but fit it loosely, so
+    the rise in AP from 0.5 to 0.3 measures how much a size class loses to
+    loose boxes rather than to signs not found at all.
+    """
+    detections = predictions.detections()
+    truth = truth_by_frame(predictions.frame_ids, signs)
+    rows = {}
+    for level in levels:
+        metric = sign_metric(iou_thresholds=(level,))
+        metric.update(detections, truth)
+        result = metric.compute()
+        rows[level] = {"all": float(result["map"])} | {
+            size: float(result[f"map_{size}"]) for size in SIZE_NAMES
+        }
+    table = pd.DataFrame(rows).T.rename_axis("IoU a hit needs")
+    return table.where(table >= 0)
+
+
+def detections_by_size(
+    predictions: Predictions, signs: pd.DataFrame, score_threshold: float, iou: float = MATCH_IOU
+) -> pd.DataFrame:
+    """
+    The detections at or above a threshold per COCO size class of their own box.
+
+    COCO's AP for a size class counts the false alarms of that size against
+    it, so a class can find its signs as often as another and still score a
+    lower AP because more of its detections hit nothing.
+    """
+    hits = detection_hits(predictions, signs, iou)
+    kept = predictions.scores >= score_threshold
+    boxes = predictions.boxes[kept]
+    area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    size = pd.cut(area, [0, *COCO_SIZE_EDGES, np.inf], labels=SIZE_NAMES, right=False)
+    grouped = pd.Series(hits[kept]).groupby(size, observed=False)
+    table = pd.DataFrame({"detections": grouped.size(), "hits": grouped.sum()})
+    table["false alarms"] = table["detections"] - table["hits"]
+    table["precision"] = table["hits"] / table["detections"].where(table["detections"] > 0)
+    return table.rename_axis("size of the detection")
 
 
 def detection_reliability(
@@ -515,112 +444,6 @@ def fixed_mask_counts(
     return torch.cat(counts).numpy()
 
 
-@torch.no_grad()
-def road_calls_by_class(
-    model: MultiTaskRCNN,
-    frames: pd.DataFrame,
-    signs: pd.DataFrame,
-    raw_dir: Path = RAW_DIR,
-    label_dir: Path = LABEL_DIR,
-    workers: int = LOADER_WORKERS,
-) -> pd.DataFrame:
-    """
-    Every labeled class with its pixels in the frames and how many of them the network calls road.
-
-    The road row counts the road found. Every other row counts false road by
-    what the pixels really are, and its `share of false road` says how much of
-    all false road that class makes up.
-    """
-    target = device()
-    model = model.to(target).eval()
-    loader = DataLoader(
-        FrameDataset(frames, signs, raw_dir, label_dir),
-        batch_size=BATCH_SIZE,
-        num_workers=workers,
-        collate_fn=collate,
-    )
-    frame_ids = frames["frame_id"].tolist()
-    totals = torch.zeros(IGNORE_LABEL + 1, dtype=torch.long)
-    called = torch.zeros(IGNORE_LABEL + 1, dtype=torch.long)
-    for images, _, _, rows in loader:
-        _, probability = model.predict([image.to(target) for image in images])
-        for road, row in zip((probability >= ROAD_THRESHOLD).cpu(), rows.tolist(), strict=True):
-            labels = torch.from_numpy(load_labels(frame_ids[row], label_dir).astype(np.int64))
-            totals += torch.bincount(labels.ravel(), minlength=IGNORE_LABEL + 1)
-            called += torch.bincount(labels[road], minlength=IGNORE_LABEL + 1)
-    table = pd.DataFrame(
-        {"pixels": totals[: len(CLASSES)].numpy(), "called road": called[: len(CLASSES)].numpy()},
-        index=pd.Index(CLASSES, name="true class"),
-    )
-    table["share called road"] = table["called road"] / table["pixels"].where(table["pixels"] > 0)
-    false_road = table["called road"].drop(ROAD_CLASS)
-    table["share of false road"] = false_road / max(false_road.sum(), 1)
-    return table
-
-
-def cached_road_calls(
-    run: Path,
-    frames: pd.DataFrame,
-    signs: pd.DataFrame,
-    path: Path,
-    raw_dir: Path = RAW_DIR,
-    label_dir: Path = LABEL_DIR,
-    workers: int = LOADER_WORKERS,
-) -> pd.DataFrame:
-    """`road_calls_by_class` for a finished run, computed once and reused while nothing changed."""
-    key = cache.fingerprint(
-        "road calls", cache.read_stamp(run), frames["frame_id"].to_numpy(), ROAD_THRESHOLD
-    )
-    if cache.is_current(path, key):
-        return pd.read_csv(path, index_col="true class")
-    model = load_model(run)
-    table = road_calls_by_class(model, frames, signs, raw_dir, label_dir, workers)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    table.to_csv(path)
-    cache.record(path, key)
-    del model
-    return table
-
-
-@torch.no_grad()
-def time_per_frame(
-    model: MultiTaskRCNN,
-    images: list[torch.Tensor],
-    warmup: int = TIMING_WARMUP,
-) -> pd.Series:
-    """
-    Milliseconds per frame for one frame at a time, from tensor to boxes and road mask.
-
-    The first `warmup` frames are run untimed, so the accelerator's start-up
-    costs stay out of the median.
-    """
-    target = device()
-    model = model.to(target).eval()
-    timings = []
-    for index, image in enumerate(images):
-        image = image.to(target)
-        synchronize(target)
-        start = time.perf_counter()
-        model.predict([image])
-        synchronize(target)
-        if index >= warmup:
-            timings.append(1000 * (time.perf_counter() - start))
-    return pd.Series(
-        {
-            "frames": len(timings),
-            "median_ms": float(np.median(timings)),
-            "p95_ms": float(np.percentile(timings, 95)),
-        }
-    )
-
-
-def timing_images(
-    frames: pd.DataFrame, count: int = TIMING_FRAMES, raw_dir: Path = RAW_DIR
-) -> list[torch.Tensor]:
-    """The first `count` frames as tensors, loaded before any timer starts."""
-    return [frame_tensor(file, raw_dir) for file in frames["file"].head(count)]
-
-
 def box_kinds(
     boxes: np.ndarray,
     scores: np.ndarray,
@@ -694,3 +517,87 @@ def prediction_panels(
             {"image": road_overlay(image, predicted, road), "title": title, "boxes": kinds}
         )
     return panels
+
+
+def gradnorm_shares(
+    history: pd.DataFrame, sum_pulls: pd.DataFrame, alphas: Sequence[float] = GRADNORM_ALPHAS
+) -> pd.DataFrame:
+    """
+    The road's share of the gradient into the backbone, per epoch, under each way of weighting.
+
+    The share is the road's gradient norm over the sum of both tasks' norms.
+    For the plain sum it is measured, from the pulls of a run trained with the
+    plain sum (`sum_pulls`). GradNorm (Chen et al. 2018) aims each task's norm
+    at the mean norm times r ** alpha, where r is the task's loss over its loss
+    at the start, divided by the mean of that ratio over the tasks; the road's
+    share is then r_road ** alpha / (r_road ** alpha + r_signs ** alpha). Alpha
+    zero gives one half, the equal balancing of this project; a larger alpha
+    gives more of the gradient to the task whose loss has fallen least.
+    `history` is a stage's `read_history`, whose first epoch stands in for the
+    start.
+    """
+    road = history[f"train_{ROAD_LOSS}"]
+    detection = [name for name in history if name.startswith("train_loss_") and name != road.name]
+    signs = history[detection].sum(axis=1)
+    ratio = pd.DataFrame({"signs": signs / signs.iloc[0], "road": road / road.iloc[0]})
+    relative = ratio.div(ratio.mean(axis=1), axis=0)
+    table = pd.DataFrame(
+        {
+            "sign loss over epoch 1": ratio["signs"],
+            "road loss over epoch 1": ratio["road"],
+        }
+    )
+    for alpha in alphas:
+        weighted = relative**alpha
+        table[f"GradNorm, alpha {alpha:g}"] = weighted["road"] / weighted.sum(axis=1)
+    table.index = history["epoch"].to_numpy()
+    pulls = sum_pulls.assign(epoch=sum_pulls["epoch"] + 1).groupby("epoch")
+    medians = pulls[["pull_signs", "pull_road"]].median()
+    table["plain sum (measured)"] = medians["pull_road"] / medians.sum(axis=1)
+    return table.rename_axis("epoch")
+
+
+def side_by_side(
+    first: pd.DataFrame, second: pd.DataFrame, labels: tuple[str, str], columns: Sequence[str]
+) -> pd.DataFrame:
+    """
+    Two tables with the same rows, such as seeds or worlds, compared score by score.
+
+    For each score: the first table's value, the second's, and the second minus
+    the first, with a last row holding the means.
+    """
+    parts = {}
+    for column in columns:
+        parts[(column, labels[0])] = first[column]
+        parts[(column, labels[1])] = second[column]
+        parts[(column, "difference")] = second[column] - first[column]
+    table = pd.DataFrame(parts)
+    table.loc["mean"] = table.mean()
+    return table
+
+
+def gain_verdicts(table: pd.DataFrame, noise: pd.Series) -> pd.DataFrame:
+    """
+    Whether the second configuration of `side_by_side` beats the first beyond the noise.
+
+    `noise` holds, per score, the run-to-run range of one configuration over
+    its seeds. A gain counts only when every row improves and the mean
+    difference exceeds that range.
+    """
+    rows = {}
+    for column in noise.index:
+        differences = table[(column, "difference")].drop("mean")
+        mean = differences.mean()
+        rows[column] = {
+            "mean difference": mean,
+            "rows improved": f"{int((differences > 0).sum())} of {len(differences)}",
+            "seed range": noise[column],
+            "gain beyond the noise": bool((differences > 0).all() and mean > noise[column]),
+        }
+    return pd.DataFrame(rows).T
+
+
+def flat_columns(table: pd.DataFrame) -> pd.DataFrame:
+    """The table with two-level column names joined into one, as a CSV file needs them."""
+    names = [" ".join(map(str, name)) if isinstance(name, tuple) else name for name in table]
+    return table.set_axis(names, axis=1)

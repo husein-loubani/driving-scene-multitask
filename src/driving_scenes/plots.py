@@ -400,19 +400,25 @@ def plot_group_scores(table: pd.DataFrame, group_name: str) -> Figure:
     return figure
 
 
-def plot_threshold_sweep(sweep: pd.DataFrame, chosen: float) -> Figure:
-    """Precision, recall and F1 of the sign detections at each confidence threshold."""
-    figure, axis = plt.subplots(figsize=(8, 3.8))
+def plot_threshold_sweep(sweep: pd.DataFrame, chosen: Mapping[str, float]) -> Figure:
+    """
+    Precision, recall and F1 of the sign detections at each confidence threshold.
+
+    `chosen` maps the name of each rule to the threshold it picks; each is
+    marked with its own line style.
+    """
+    figure, axis = plt.subplots(figsize=(8.5, 3.8))
     for column in ("precision", "recall", "f1"):
         axis.plot(sweep["threshold"], sweep[column], marker="o", markersize=3, label=column)
-    axis.axvline(chosen, color="0.4", linestyle=":", label=f"chosen ({chosen:.2f})")
+    for (name, threshold), style in zip(chosen.items(), (":", "--", "-."), strict=False):
+        axis.axvline(threshold, color="0.3", linestyle=style, label=f"{name} ({threshold:.2f})")
     axis.set(
         xlabel="Confidence threshold",
         ylabel="Score",
         title="Validation: choosing where a detection counts as a sign",
         ylim=(0, 1),
     )
-    axis.legend()
+    axis.legend(loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
     figure.tight_layout()
     return figure
 
@@ -517,3 +523,127 @@ def truth_panels(
             }
         )
     return panels
+
+
+def plot_validation_candidates(table: pd.DataFrame, chosen: str) -> Figure:
+    """
+    How many different signs each world shows, and its share of small signs.
+
+    `table` is `exploration.validation_candidates`; the world that validates,
+    `chosen`, is drawn in its own color.
+    """
+    figure, axes = plt.subplots(1, 2, figsize=(11, 3.6))
+    labels = [str(world) for world in table.index]
+    colors = [PALETTE["multi"] if world == chosen else PALETTE["signs"] for world in table.index]
+    panels = (
+        ("distinct signs", "Different signs over the whole video", "Different signs"),
+        ("share small", "Share of small signs (COCO)", "Share of sign regions"),
+    )
+    for axis, (column, title, label) in zip(axes, panels, strict=True):
+        bars = axis.bar(labels, table[column], color=colors)
+        axis.bar_label(bars, fmt="%.0f" if column == "distinct signs" else "%.2f", fontsize=8)
+        axis.set(title=title, xlabel="World", ylabel=label)
+    axes[1].set_ylim(0, 1)
+    # The right panel's bars stay below 0.7, so its top left corner is free.
+    axes[1].legend(
+        handles=[
+            Patch(color=PALETTE["multi"], label=f"validation world ({chosen})"),
+            Patch(color=PALETTE["signs"], label="other development worlds"),
+        ],
+        loc="upper left",
+    )
+    figure.tight_layout()
+    return figure
+
+
+def plot_gradnorm_shares(table: pd.DataFrame) -> Figure:
+    """
+    The road's share of the gradient into the backbone per epoch, for each way of weighting.
+
+    `table` is `evaluate.gradnorm_shares`.
+    """
+    figure, axis = plt.subplots(figsize=(8.5, 3.8))
+    shares = [name for name in table if name.startswith(("GradNorm", "plain sum"))]
+    styles = dict(zip(shares, ("-", "--", "-.", ":", "-"), strict=False))
+    for index, name in enumerate(shares):
+        color = (
+            PALETTE["single"]
+            if name.startswith("plain")
+            else plt.get_cmap("Purples")(0.45 + 0.55 * index / max(len(shares) - 1, 1))
+        )
+        label = f"{name}: equal pulls, the balancing used here" if name.endswith(" 0") else name
+        axis.plot(
+            table.index, table[name], marker="o", linestyle=styles[name], color=color, label=label
+        )
+    axis.set(
+        xlabel="Epoch of stage two",
+        ylabel="Road's share of the gradient norm",
+        title="How much of the backbone's gradient comes from the road",
+        ylim=(0, 0.6),
+    )
+    axis.legend(loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
+    figure.tight_layout()
+    return figure
+
+
+def plot_ap_by_iou(table: pd.DataFrame) -> Figure:
+    """
+    Sign AP at each IoU level a hit needs, per COCO size class.
+
+    `table` is `evaluate.ap_by_size_at`: one row per IoU level, one column per
+    size class and one for all signs.
+    """
+    figure, axis = plt.subplots(figsize=(8.5, 3.8))
+    positions = np.arange(len(table.columns))
+    width = 0.8 / len(table)
+    shades = plt.get_cmap("Greens")(np.linspace(0.45, 0.85, len(table)))
+    for index, (level, row) in enumerate(table.iterrows()):
+        offset = positions + (index - (len(table) - 1) / 2) * width
+        bars = axis.bar(offset, row, width=width, color=shades[index], label=f"IoU {level:g}")
+        axis.bar_label(bars, fmt="%.2f", fontsize=8)
+    axis.set_xticks(positions, table.columns)
+    axis.set(
+        xlabel="Signs",
+        ylabel="Average precision",
+        title="Sign AP when a hit needs less overlap",
+        ylim=(0, 1),
+    )
+    axis.legend(title="A hit needs", loc="upper left")
+    figure.tight_layout()
+    return figure
+
+
+def plot_side_by_side(
+    table: pd.DataFrame,
+    labels: tuple[str, str],
+    scores: Mapping[str, str],
+    row_name: str,
+) -> Figure:
+    """
+    Two configurations compared row by row (seeds or worlds), one panel per score.
+
+    `table` is `evaluate.side_by_side`; `scores` maps each score's column to its
+    title. Each row shows both values joined by a line, so the direction and
+    size of every difference reads at a glance; the mean row is left out.
+    """
+    shown = table.drop(index="mean")
+    figure, axes = plt.subplots(
+        1, len(scores), figsize=(5.2 * len(scores), 0.5 * len(shown) + 1.9), sharey=True
+    )
+    axes = np.atleast_1d(axes)
+    positions = np.arange(len(shown))
+    colors = (PALETTE["multi"], PALETTE["single"])
+    for axis, (column, title) in zip(axes, scores.items(), strict=True):
+        first, second = shown[(column, labels[0])], shown[(column, labels[1])]
+        axis.hlines(positions, np.minimum(first, second), np.maximum(first, second), color="0.7")
+        axis.scatter(first, positions, color=colors[0], marker="o", s=40, label=labels[0], zorder=3)
+        axis.scatter(
+            second, positions, color=colors[1], marker="s", s=40, label=labels[1], zorder=3
+        )
+        axis.set(title=title, xlabel="Score")
+    axes[0].set_yticks(positions, [str(index) for index in shown.index])
+    axes[0].set_ylabel(row_name)
+    axes[0].invert_yaxis()
+    axes[-1].legend(loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
+    figure.tight_layout()
+    return figure

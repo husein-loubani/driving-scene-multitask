@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import torch
 
+from driving_scenes import dataset as dataset_module
 from driving_scenes.config import IGNORE_LABEL
 from driving_scenes.dataset import (
     BOX_COLUMNS,
@@ -192,3 +193,35 @@ def test_collate_keeps_lists_for_the_detector_and_stacks_the_masks(indexed, raw_
     images, targets, roads, rows = collate([data[0], data[2]])
     assert isinstance(images, list) and len(images) == len(targets) == 2
     assert roads.shape == (2, HEIGHT, WIDTH) and rows.tolist() == [0, 2]
+
+
+def test_a_zoom_out_shrinks_the_frame_and_its_boxes_inside_an_unlabeled_border(
+    indexed, raw_dir, monkeypatch
+):
+    monkeypatch.setattr(dataset_module, "AUGMENT_SCALE", (0.5, 0.5))
+    monkeypatch.setattr(dataset_module, "AUGMENT_SHIFT", (0.0, 0.0))
+    monkeypatch.setattr(dataset_module, "AUGMENT_COLOR", {})
+    frames, signs, label_dir = indexed
+    image, target, road, _ = FrameDataset(frames, signs, raw_dir, label_dir, augment=True)[1]
+    assert image.shape == (3, HEIGHT, WIDTH) and road.shape == (HEIGHT, WIDTH)
+    assert set(torch.unique(road).tolist()) <= {0, 1, IGNORE_LABEL}
+    assert road[0, 0] == IGNORE_LABEL and road[-1, -1] == IGNORE_LABEL, "the border has no label"
+    assert road[HEIGHT // 2 + 4, WIDTH // 2] == 1, "the road is still below the middle"
+    # Halved about the center (48, 24): x -> 48 + (x - 48) / 2, y -> 24 + (y - 24) / 2.
+    expected = [[48 + (x - 48) / 2, 24 + (y - 24) / 2, 48 + (u - 48) / 2, 24 + (v - 24) / 2]
+                for x, y, u, v in SIGNS[1]]  # fmt: skip
+    np.testing.assert_allclose(target["boxes"].numpy(), expected, atol=1.0)
+    assert len(target["labels"]) == len(target["boxes"])
+
+
+def test_a_box_the_zoom_pushes_out_of_the_frame_is_dropped_with_its_label(
+    indexed, raw_dir, monkeypatch
+):
+    monkeypatch.setattr(dataset_module, "AUGMENT_SCALE", (2.0, 2.0))
+    monkeypatch.setattr(dataset_module, "AUGMENT_SHIFT", (0.0, 0.0))
+    monkeypatch.setattr(dataset_module, "AUGMENT_COLOR", {})
+    frames, signs, label_dir = indexed
+    _, target, road, _ = FrameDataset(frames, signs, raw_dir, label_dir, augment=True)[1]
+    # Doubled about the center, both signs of this frame end up outside it or flattened.
+    assert target["boxes"].shape == (0, 4) and target["labels"].shape == (0,)
+    assert road.eq(IGNORE_LABEL).sum() < road.numel() // 10, "zooming in leaves no border"

@@ -8,12 +8,13 @@ import pandas as pd
 import pytest
 import torch
 
-from driving_scenes import cache
+from driving_scenes import cache, config
 from driving_scenes import dataset as dataset_module
 from driving_scenes.modeling import model as model_module
 from driving_scenes.modeling import train as train_module
 from driving_scenes.modeling.train import (
     MONITOR,
+    FrameData,
     TaskBalance,
     best_epoch,
     fit,
@@ -192,3 +193,35 @@ def test_history_has_one_row_per_epoch(tmp_path):
     history = read_history(tmp_path)
     assert history["epoch"].tolist() == [1, 2]
     assert history["train_loss"].tolist() == [2.0, 1.0] and "step" not in history
+
+
+def test_the_trainer_runs_at_the_configured_precision(tiny, monkeypatch):
+    train, val, signs, common = tiny
+    seen = {}
+
+    class Recording(train_module.Trainer):
+        def __init__(self, *args, **kwargs):
+            seen.update(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(train_module, "Trainer", Recording)
+    fit(train, val, signs, "heads", stages=0, epochs=1, lr=0.01, **common)
+    assert seen["precision"] == config.PRECISION
+
+
+def test_a_changed_constant_of_the_network_trains_the_run_again(tiny, monkeypatch):
+    train, val, signs, common = tiny
+    first = fit(train, val, signs, "heads", stages=0, epochs=1, lr=0.01, **common)
+    stamp = cache.read_stamp(first)
+    monkeypatch.setattr(config, "ROAD_HEAD_GROUPS", config.ROAD_HEAD_GROUPS // 2)
+    fit(train, val, signs, "heads", stages=0, epochs=1, lr=0.01, **common)
+    assert cache.read_stamp(first) != stamp, "the old run is not reused under its old name"
+
+
+def test_the_augmentation_reaches_the_training_frames_only(tiny):
+    train, val, signs, common = tiny
+    data = FrameData(train, val, signs, common["raw_dir"], common["label_dir"], 0, 0, True)
+    assert data.loader(train, training=True).dataset.augment is not None
+    assert data.loader(val, training=False).dataset.augment is None
+    plain = FrameData(train, val, signs, common["raw_dir"], common["label_dir"], 0, 0)
+    assert plain.loader(train, training=True).dataset.augment is None

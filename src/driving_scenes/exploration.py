@@ -32,6 +32,7 @@ from driving_scenes.config import (
     NEIGHBOR_GAP,
     ROAD_HEAD_STRIDE,
     TALL_ASPECT,
+    TRACK_IOU,
     VARIATIONS,
 )
 from driving_scenes.dataset import BOX_COLUMNS, ROAD_INDEX, load_labels
@@ -39,29 +40,31 @@ from driving_scenes.dataset import BOX_COLUMNS, ROAD_INDEX, load_labels
 SIZE_NAMES = ("small", "medium", "large")
 
 
-def group_summary(frames: pd.DataFrame, by: str) -> pd.DataFrame:
+def group_summary(frames: pd.DataFrame, by: str, labels: bool = True) -> pd.DataFrame:
     """
     Per group of frames, such as a world or a partition: its size and what it shows.
 
     A moment is one step of one world's video, shown in up to ten renderings.
     The road share counts every pixel of the frames, unlabeled ones included.
+    With `labels` false only the size columns are computed, so a sealed world
+    can be counted without reading anything its labels say.
     """
-    table = frames.assign(
-        moment=frames["world"] + "_" + frames["step"].astype(str),
-        pixels=frames["width"] * frames["height"],
-        has_sign=frames["signs"] > 0,
-    )
+    table = frames.assign(moment=frames["world"] + "_" + frames["step"].astype(str))
     grouped = table.groupby(by)
     summary = pd.DataFrame(
         {
             "moments": grouped["moment"].nunique(),
             "frames": grouped.size(),
             "renderings": grouped["variation"].nunique(),
-            "signs per frame": grouped["signs"].mean(),
-            "frames with a sign": grouped["has_sign"].mean(),
-            "road share": grouped["pixels_road"].sum() / grouped["pixels"].sum(),
         }
     )
+    if labels:
+        labeled = table.assign(
+            pixels=table["width"] * table["height"], has_sign=table["signs"] > 0
+        ).groupby(by)
+        summary["signs per frame"] = labeled["signs"].mean()
+        summary["frames with a sign"] = labeled["has_sign"].mean()
+        summary["road share"] = labeled["pixels_road"].sum() / labeled["pixels"].sum()
     summary.insert(1, "share of moments", summary["moments"] / summary["moments"].sum())
     if by != "world":
         summary.insert(0, "worlds", grouped["world"].unique().map(lambda w: ", ".join(sorted(w))))
@@ -106,6 +109,74 @@ def describe_signs(signs: pd.DataFrame, frames: pd.DataFrame) -> pd.DataFrame:
         | (table["y_max"] >= table["frame_height"] - BORDER_MARGIN)
     )
     return table.drop(columns=["frame_width", "frame_height"])
+
+
+def sign_regions(signs: pd.DataFrame, frames: pd.DataFrame) -> pd.DataFrame:
+    """
+    `describe_signs` for the sign regions of the given frames, with the `fragment` flag.
+
+    Restricting the regions first keeps the test world out of every table built
+    from them until its labels are meant to open.
+    """
+    mine = signs[signs["frame_id"].isin(set(frames["frame_id"]))].reset_index(drop=True)
+    return describe_signs(mine, frames).assign(fragment=has_close_neighbor(mine))
+
+
+def sign_tracks(
+    described: pd.DataFrame, frames: pd.DataFrame, variation: str, iou: float = TRACK_IOU
+) -> pd.Series:
+    """
+    Roughly how many different signs each world shows, followed through one rendering.
+
+    Step by step, a sign box that overlaps one of the previous step's boxes by
+    `iou` continues a sign already counted, and a box that overlaps none of
+    them starts a new one. A sign hidden for a step is counted twice, so the
+    count errs on the high side.
+    """
+    shown = described[described["variation"] == variation]
+    boxes = {
+        key: group[BOX_COLUMNS].to_numpy(np.float32)
+        for key, group in shown.groupby(["world", "step"])
+    }
+    empty = np.zeros((0, 4), np.float32)
+    counts = {}
+    for world, steps in frames[frames["variation"] == variation].groupby("world")["step"]:
+        previous, new = empty, 0
+        for step in np.sort(steps.unique()):
+            current = boxes.get((world, step), empty)
+            if len(current) and len(previous):
+                overlap = box_iou(torch.from_numpy(current), torch.from_numpy(previous))
+                new += int((overlap.max(dim=1).values < iou).sum())
+            else:
+                new += len(current)
+            previous = current
+        counts[world] = new
+    return pd.Series(counts, name="distinct signs")
+
+
+def validation_candidates(
+    frames: pd.DataFrame, described: pd.DataFrame, variation: str
+) -> pd.DataFrame:
+    """
+    What would make each world an easy or a hard world to validate on, from its labels alone.
+
+    Per world: its moments, how many signs a frame holds, the share of small
+    signs and of bare posts (regions more than `TALL_ASPECT` times taller than
+    wide), and how many different signs it shows over its whole video, which
+    says how many independent cases a score on that world rests on.
+    """
+    summary = group_summary(frames, "world")[["moments", "signs per frame", "frames with a sign"]]
+    sizes = pd.crosstab(described["world"], described["size"], normalize="index")
+    tall = (described["aspect"] > TALL_ASPECT).groupby(described["world"]).mean()
+    tracks = sign_tracks(described, frames, variation)
+    return summary.assign(
+        **{
+            "share small": sizes["small"],
+            f"share more than {TALL_ASPECT} times taller than wide": tall,
+            "distinct signs": tracks,
+            "moments per distinct sign": summary["moments"] / tracks,
+        }
+    )
 
 
 def sign_summary(described: pd.DataFrame) -> pd.Series:

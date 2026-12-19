@@ -30,7 +30,10 @@ from driving_scenes.exploration import (
     rendering_agreement,
     rendering_examples,
     sign_examples,
+    sign_regions,
     sign_summary,
+    sign_tracks,
+    validation_candidates,
     world_examples,
 )
 from tests.conftest import HEIGHT, ROAD_TOP, WIDTH
@@ -253,3 +256,46 @@ def test_examples_take_the_middle_of_each_video_and_every_rendering_of_a_moment(
     assert set(middle["variation"]) == {"clone"}
     moment = rendering_examples(frames, "0002", 2)
     assert moment["variation"].tolist() == ["clone", "fog"] and set(moment["step"]) == {2}
+
+
+def test_sign_regions_describe_only_the_signs_of_the_given_frames(indexed):
+    frames, signs, _ = indexed
+    world = frames[frames["world"] == "0002"]
+    regions = sign_regions(signs, world)
+    assert set(regions["world"]) == {"0002"}
+    assert len(regions) == signs["frame_id"].isin(world["frame_id"]).sum()
+    assert regions["fragment"].dtype == bool and not regions["fragment"].isna().any()
+
+
+def test_a_sign_is_counted_once_while_it_stays_in_view():
+    def box(x):
+        return {"x_min": x, "y_min": 0.0, "x_max": x + 10.0, "y_max": 20.0}
+
+    rows = [
+        {"world": "w", "variation": "clone", "step": 0} | box(0),
+        {"world": "w", "variation": "clone", "step": 1} | box(1),
+        {"world": "w", "variation": "clone", "step": 1} | box(50),
+        {"world": "w", "variation": "clone", "step": 3} | box(1),
+        {"world": "w", "variation": "fog", "step": 0} | box(80),
+    ]
+    frames = pd.DataFrame({"world": "w", "variation": "clone", "step": [0, 1, 2, 3]})
+    # Step 1 continues the first sign and adds one; after the empty step 2 it starts again.
+    assert sign_tracks(pd.DataFrame(rows), frames, "clone").to_dict() == {"w": 3}
+
+
+def test_validation_candidates_count_what_each_world_offers(indexed):
+    frames, signs, _ = indexed
+    table = validation_candidates(frames, sign_regions(signs, frames), "clone")
+    assert table.index.tolist() == ["0001", "0002"]
+    # Step 0's sign continues into step 1 (IoU 0.5); step 1 adds a second sign.
+    assert table["distinct signs"].tolist() == [2, 2]
+    assert table["moments per distinct sign"].tolist() == pytest.approx([1.5, 1.5])
+    assert table["share small"].tolist() == pytest.approx([1.0, 1.0])
+
+
+def test_a_sealed_world_is_counted_without_its_labels(indexed):
+    frames, _, _ = indexed
+    sealed = frames.drop(columns=["signs", "pixels_road"])
+    table = group_summary(sealed, "world", labels=False)
+    assert table.columns.tolist() == ["moments", "share of moments", "frames", "renderings"]
+    assert table["moments"].tolist() == [3, 3] and table["share of moments"].sum() == 1.0
